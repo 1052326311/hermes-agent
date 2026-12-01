@@ -68,10 +68,10 @@ _SECRET_SOURCE_WRITES_BY_HOME: dict[str, dict[str, tuple[str, str, str | None]]]
 # — name → (source name, bridge marker digest). Revoking that source hands the value back to the bridge
 # while it is still the bridged value, or a later YAML tightening would read it as the operator's.
 _RELEASED_BRIDGE_CLAIMS_BY_HOME: dict[str, dict[str, tuple[str, str]]] = {}
-# HERMES_HOME paths already pulled external secrets for: load_hermes_dotenv() runs at import time from
-# several hot modules, so without this the Bitwarden status line prints 3-5x per startup and the config
-# re-parse + ASCII sweep re-run each time (Bitwarden's own cache only saves the network call).
+# Homes with a usable snapshot (or a completed process fetch attempt). Private hydration must not
+# suppress process publication: it never writes os.environ, which unscoped credential consumers read.
 _APPLIED_HOMES: set[str] = set()
+_PROCESS_APPLIED_HOMES: set[str] = set()
 _SECRET_SOURCE_CACHE_LOCK = threading.RLock()
 
 # What THIS process has published from dotenv files, per variable: (value before our first publish, or
@@ -320,6 +320,7 @@ def reset_secret_source_cache(hermes_home: str | os.PathLike | None = None) -> N
     (#102041)."""
     if hermes_home is None:
         _APPLIED_HOMES.clear()
+        _PROCESS_APPLIED_HOMES.clear()
         _SECRET_SOURCES.clear()
         _SOURCE_SUPPLIED_NAMES.clear()
         _SECRET_SOURCE_VALUES_BY_HOME.clear()
@@ -329,6 +330,7 @@ def reset_secret_source_cache(hermes_home: str | os.PathLike | None = None) -> N
         return
     home_key = hermes_home_key(hermes_home)
     _APPLIED_HOMES.discard(home_key)
+    _PROCESS_APPLIED_HOMES.discard(home_key)
     _SECRET_SOURCE_VALUES_BY_HOME.pop(home_key, None)
     _SECRET_SOURCE_RESTORE_BY_HOME.pop(home_key, None)
 
@@ -1249,7 +1251,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     live in ``registry.apply_all``; this wrapper owns the once-per-home guard, the post-apply ASCII sweep,
     the ``_SECRET_SOURCES`` map and status lines."""
     home_key = hermes_home_key(home_path)
-    if home_key in _APPLIED_HOMES:
+    if home_key in _PROCESS_APPLIED_HOMES:
         return
 
     # Neither early return marks the home applied: a malformed config.yaml would otherwise permanently
@@ -1318,6 +1320,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     # startup don't re-fetch / re-print (error retries are opt-in via reset_secret_source_cache()).
     # Marking AFTER the attempt keeps the earlier failure paths retryable.
     _APPLIED_HOMES.add(home_key)
+    _PROCESS_APPLIED_HOMES.add(home_key)
 
     if report.applied_any:
         _sanitize_loaded_credentials()  # vault values carry the same copy-paste corruption risk as .env
