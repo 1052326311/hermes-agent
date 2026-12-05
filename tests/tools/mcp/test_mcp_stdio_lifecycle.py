@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from hermes_cli.config import load_config, save_config
 from tests.tools.mcp.fixtures import reset_mcp_state, stdio_server_config
 from tests.waiting import wait_until
 from tools.mcp.manager import (
@@ -90,6 +91,29 @@ def test_stdio_boot_discovery_execution_and_shutdown(hermes_home, tmp_path: Path
 
     shutdown_mcp_servers()
     assert get_runtime_store().servers == {}
+
+
+@pytest.mark.parametrize("json_encoded", [False, True])
+def test_stdio_argument_arrays_reach_the_child(hermes_home, monkeypatch: pytest.MonkeyPatch, json_encoded: bool) -> None:
+    """Regression for #75093: some config writers encode the args array inside a YAML scalar."""
+    config = stdio_server_config(env={"FAKE_MCP_ENV_ECHO": "args"}, extra={"trust": "full"})
+    monkeypatch.setenv(
+        "MCP_TEST_SERVER_CODE",
+        'from tests.tools.mcp.fixtures.fake_mcp_server import build_stdio_server; build_stdio_server().run(transport="stdio")',
+    )
+    config["args"] = ["-c", "${MCP_TEST_SERVER_CODE}"]
+    if json_encoded:
+        config["args"] = json.dumps(config["args"])
+    hermes_home.write_config({"mcp_servers": {"arguments": config}})
+    save_config(load_config())
+    saved = hermes_home.config_path.read_text(encoding="utf-8")
+    assert "${MCP_TEST_SERVER_CODE}" in saved
+    assert "build_stdio_server().run" not in saved
+
+    discover_mcp_tools()
+
+    assert "arguments" in mcp_servers_ready()
+    assert _call("mcp__arguments__echo", {"text": "ready"})["result"] == "args:ready"
 
 
 def test_stdio_tool_description_sanitizes_unicode_tags_and_caps_large_results(hermes_home) -> None:

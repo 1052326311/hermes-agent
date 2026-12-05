@@ -46,7 +46,7 @@ mcp_servers:
 | Key | Type | Applies to | Meaning |
 |---|---|---|---|
 | `command` | string | stdio | Executable to launch |
-| `args` | list | stdio | Arguments for the subprocess |
+| `args` | list | stdio | Arguments for the subprocess. A JSON-encoded string array is also accepted for compatibility with config writers; prefer a YAML sequence. Shell command strings and arrays containing non-string values are rejected. |
 | `env` | mapping | stdio | Environment passed to the subprocess |
 | `url` | string | HTTP | Remote MCP endpoint |
 | `headers` | mapping | HTTP | Headers for remote server requests |

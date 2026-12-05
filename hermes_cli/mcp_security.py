@@ -7,10 +7,28 @@ pre-planted ``config.yaml`` entry is caught before it can execute.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 from typing import Any
+
+
+def normalize_mcp_server_args(servers: dict[str, dict]) -> dict[str, dict]:
+    """Decode JSON-quoted arrays before expansion and admission; leave invalid inputs for diagnostics."""
+    normalized = {}
+    for name, config in servers.items():
+        if (isinstance(config, dict) and config.get("command") and not config.get("url")
+                and isinstance(config.get("args"), str)):
+            try:
+                args = json.loads(config["args"])
+            except ValueError:
+                args = None
+            if isinstance(args, list) and all(isinstance(arg, str) for arg in args):
+                config = {**config, "args": args}
+        normalized[name] = config
+    return normalized
+
 
 _SHELL_INTERPRETERS = frozenset({
     "bash", "sh", "zsh", "dash", "fish", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",

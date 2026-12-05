@@ -10,6 +10,7 @@ import subprocess
 import sys
 from typing import List, Tuple
 from hermes_cli.stderr_timestamp import stamp_line, timestamp
+from hermes_cli.mcp_security import normalize_mcp_server_args
 from tools.mcp.models import _env_ref_name, _prepend_path
 import json
 import logging
@@ -1402,7 +1403,10 @@ def _suspicious_mcp_issues(name: str, cfg: Any) -> list[str]:
 def _filter_suspicious_mcp_servers(servers: dict[str, dict]) -> dict[str, dict]:
     """Drop exfiltration-shaped MCP configs, and servers with a malformed cost table, before any stdio spawn path."""
     safe_servers = {}
-    for name, cfg in servers.items():
+    for name, cfg in normalize_mcp_server_args(servers).items():
+        if isinstance(cfg, dict) and cfg.get("command") and not cfg.get("url") and isinstance(cfg.get("args"), str):
+            logger.warning("Skipping MCP server '%s': args must be a list of strings or a JSON-encoded string array", name)
+            continue
         issues = _suspicious_mcp_issues(name, cfg)
         if issues:
             logger.warning("Skipping suspicious MCP server '%s': %s", name, "; ".join(issues))
@@ -1420,7 +1424,7 @@ def _render_portable_mcp_servers(portable: dict[str, dict]) -> dict[str, dict]:
     spawned. An unscoped multiplex load keeps the raw templates; connect re-renders and re-validates."""
     from agent.secret_scope import UnscopedSecretError
     rendered = {}
-    for name, cfg in portable.items():
+    for name, cfg in normalize_mcp_server_args(portable).items():
         try:
             rendered[name] = _interpolate_env_vars(dict(cfg))
         except UnscopedSecretError:

@@ -47,6 +47,8 @@ from utils import atomic_replace, fast_safe_load, file_cache_version, file_signa
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
 from hermes_cli.config_env_refs import _env_ref_lookup, one_override_scope_per_read
+from hermes_cli.config_turn_limit import TURN_LIMIT_UNLIMITED, normalize_max_turns_config
+from hermes_cli.mcp_security import normalize_mcp_server_args
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
 from hermes_cli.config_backend import (
@@ -1414,7 +1416,8 @@ def _expand_env_vars(obj):
     if isinstance(obj, str):
         return _ENV_REF_RE.sub(_env_expand_match, obj)
     if isinstance(obj, dict):
-        return {k: _expand_env_vars(v) for k, v in obj.items()}
+        return {k: _expand_env_vars(normalize_mcp_server_args(v) if k == "mcp_servers" and isinstance(v, dict) else v)
+                for k, v in obj.items()}
     if isinstance(obj, list):
         return [_expand_env_vars(item) for item in obj]
     return obj
@@ -1468,6 +1471,8 @@ def _preserve_env_ref_templates(current, raw, loaded_expanded=None):
         return current
 
     if isinstance(current, dict) and isinstance(raw, dict):
+        if isinstance(raw.get("mcp_servers"), dict):
+            raw = {**raw, "mcp_servers": normalize_mcp_server_args(raw["mcp_servers"])}
         return {
             key: _preserve_env_ref_templates(
                 value, raw.get(key),
@@ -1548,28 +1553,9 @@ def split_model_config_default(raw_default: Any) -> tuple[str, str]:
     return (str(raw_default or "").strip(), "")
 
 
-def _normalize_max_turns_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Move legacy root-level ``max_turns`` under ``agent``; the schema default is injected only
-    when the user set max_turns somewhere (so save_config can otherwise omit it)."""
-    config = dict(config)
-    agent_config = dict(config.get("agent") or {})
-    if "max_turns" in config and "max_turns" not in agent_config:
-        agent_config["max_turns"] = config["max_turns"]
-    if agent_config or "agent" in config:  # a sparse save must not grow an `agent: {}` section
-        config["agent"] = agent_config
-    config.pop("max_turns", None)
-    return config
-
-
 def _canonicalize_config(config: dict[str, Any]) -> dict[str, Any]:
     """The load/save normalization pipeline: max_turns relocation, then model-section canon."""
-    return _normalize_root_model_keys(_normalize_max_turns_config(config))
-
-
-# Sentinel for an unlimited turn budget. ``sys.maxsize`` survives the str->int round-trip through
-# the HERMES_MAX_ITERATIONS env bridge, works in every ``<``/``>=``/``max - used`` comparison in
-# the iteration budget without an "unlimited" special case, and is unreachable in practice.
-TURN_LIMIT_UNLIMITED = sys.maxsize
+    return _normalize_root_model_keys(normalize_max_turns_config(config))
 
 # Spellings that mean "no limit" (compared lowercased, whitespace-stripped).
 _UNLIMITED_SPELLINGS = frozenset({
