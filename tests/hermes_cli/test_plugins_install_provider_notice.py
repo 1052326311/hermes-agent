@@ -96,6 +96,40 @@ def test_a_provider_plugin_left_unenabled_is_reported_as_active(world, tmp_path,
     assert providers.get_provider_profile("noticeprov") is not None  # the line matches what loads
 
 
+@pytest.mark.parametrize("provider,disabled", [(True, False), (True, True), (False, False)])
+def test_install_explains_effective_activation_before_the_enable_decision(
+    world, tmp_path, capsys, monkeypatch, provider, disabled,
+):
+    """#164782: declining the prompt must not conceal an already active provider."""
+    if disabled:
+        from hermes_cli.config import atomic_config_write
+
+        atomic_config_write(world / "config.yaml", {"plugins": {"enabled": [], "disabled": ["noticeprov"]}})
+    before = (world / "config.yaml").read_bytes()
+    repo = _git_repo(tmp_path / "src", "noticeprov", provider=provider)
+    monkeypatch.setattr(plugins_cmd, "_is_tty", lambda: True)
+    decisions = []
+
+    def decline(prompt):
+        displayed = " ".join(capsys.readouterr().out.split())
+        if provider and not disabled:
+            assert _new_line("noticeprov") in displayed
+        else:
+            assert "Provider plugins are active" not in displayed
+        decisions.append(prompt)
+        return False
+
+    monkeypatch.setattr(plugins_cmd, "_ask_yes", decline)
+    _install(repo, capsys, enable=None)
+
+    assert decisions == ["  Enable 'noticeprov' now? [y/N]: "]
+    assert (world / "config.yaml").read_bytes() == before
+    _clear_provider_caches()
+    import providers
+
+    assert (providers.get_provider_profile("noticeprov") is not None) == (provider and not disabled)
+
+
 def test_an_ordinary_plugin_left_unenabled_prints_the_same_line_as_before(world, tmp_path, capsys):
     repo = _git_repo(tmp_path / "src", "noticeplain", provider=False)
 

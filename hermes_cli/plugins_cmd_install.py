@@ -717,6 +717,17 @@ def _not_enabled_notice(target: Path, installed_name: str) -> str:
             f"Run `hermes plugins enable {installed_name}` to activate.[/dim]")
 
 
+def _confirm_plugin_enable(target: Path, installed_name: str, console, *, is_memory_provider: bool) -> bool:
+    """Explain implicit activation before asking about an explicit selection."""
+    if not _pc()._is_tty():
+        return False
+    if _pc()._default_on(target, "user"):
+        console.print(_not_enabled_notice(target, installed_name))
+    return _pc()._ask_yes(
+        f"  Use '{installed_name}' as the memory provider now? [y/N]: " if is_memory_provider
+        else f"  Enable '{installed_name}' now? [y/N]: ")
+
+
 def cmd_install(
     identifier: str,
     force: bool = False,
@@ -803,9 +814,7 @@ def cmd_install(
     from plugins.memory import _defines_memory_provider
     is_memory_provider = _defines_memory_provider(target)
     if should_enable is None and not already_active:
-        should_enable = _pc()._is_tty() and _pc()._ask_yes(
-            f"  Use '{installed_name}' as the memory provider now? [y/N]: " if is_memory_provider
-            else f"  Enable '{installed_name}' now? [y/N]: ")
+        should_enable = _confirm_plugin_enable(target, installed_name, console, is_memory_provider=is_memory_provider)
     deps_ok, deps_reason = (True, None)
     if should_enable and not already_active:
         deps_ok, deps_reason = _install_plugin_python_deps(installed_manifest, target, console,
@@ -836,7 +845,7 @@ def cmd_install(
     if already_active and not (is_memory_provider and enable):
         console.print("[dim]Replacement installed; plugin selection was not changed.[/dim]")
     elif is_memory_provider:
-        _select_memory_provider(target.name, console, select=should_enable)
+        _select_memory_provider(target.name, console, select=bool(should_enable))
     elif should_enable:
         from hermes_cli.plugins_admission import AdmissionRefused
 
