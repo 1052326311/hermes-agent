@@ -99,3 +99,16 @@ def test_short_description_layout_is_unchanged(run_menu, description):
     start = 3 + (2 if description else 0)
     assert "model-00" in frames[0][start]
     assert not any("more description lines" in row for row in frames[0].values())
+
+
+@pytest.mark.parametrize("headings", [None, {0: "Available models"}])
+def test_description_survives_numbered_fallback(monkeypatch, capsys, headings):
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setitem(sys.modules, "curses", None)
+    monkeypatch.setattr(curses_ui, "_read_numbered_choice", lambda prompt: 1)
+    selected = curses_ui.curses_radiolist(
+        "Choose a model", ["model-00", "model-01"], selected=1,
+        description="Compare quality, latency and cost.", headings=headings)
+    text = capsys.readouterr().out
+    assert text.index("Choose a model") < text.index("Compare quality, latency and cost.") < text.index("model-00")
+    assert selected == 1

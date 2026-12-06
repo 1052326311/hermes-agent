@@ -606,6 +606,11 @@ def _remove_custom_provider(config):
     print(f'✅ Removed "{removed_name}" from custom providers.')
 
 
+_REASONING_EFFORT_DESCRIPTION = (
+    "Reasoning effort controls how much the model thinks before answering.\n"
+    "Higher levels may improve difficult answers but take longer and cost more.")
+
+
 def _prompt_reasoning_effort_selection(efforts, current_effort="", *, default_label=""):
     """Prompt for a reasoning effort. Returns a level, 'none', "" (only with *default_label*: the
     "use the provider default" row), or None to keep current."""
@@ -640,13 +645,14 @@ def _prompt_reasoning_effort_selection(efforts, current_effort="", *, default_la
 
     n = len(ordered)
     rows = [_label(effort) for effort in ordered] + [label for _, label in tail]
-    idx = _radiolist("Select reasoning effort:", rows, default_idx)
+    idx = _radiolist("Select reasoning effort:", rows, default_idx, description=_REASONING_EFFORT_DESCRIPTION)
     if idx is not None:
         if idx < 0:
             return None
         print()
     else:
         print("Select reasoning effort:")
+        print(_REASONING_EFFORT_DESCRIPTION)
         for i, row in enumerate(rows, 1):
             print(f"  {i}. {row}")
         print()

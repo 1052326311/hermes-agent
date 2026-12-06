@@ -1,5 +1,34 @@
 from hermes_cli.main_provider_setup import _prompt_reasoning_effort_selection
 from hermes_cli.setup import _current_reasoning_effort
+import pytest
+
+
+@pytest.mark.parametrize("renderer", ["curses", "numbered", "legacy"])
+def test_reasoning_choice_explains_the_tradeoff_before_selection(monkeypatch, capsys, renderer):
+    """#164780: both terminal paths explain the setting where the operator chooses it."""
+    import sys
+    from hermes_cli import curses_ui, main_provider_setup
+
+    shown = {}
+    if renderer == "curses":
+        def choose(title, items, *, selected=0, description=None, **kwargs):
+            shown["description"] = description
+            return selected
+
+        monkeypatch.setattr(curses_ui, "curses_radiolist", choose)
+    elif renderer == "numbered":
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setitem(sys.modules, "curses", None)
+        monkeypatch.setattr(curses_ui, "_read_numbered_choice", lambda prompt: 1)
+    else:
+        monkeypatch.setattr(main_provider_setup, "_radiolist", lambda *args, **kwargs: None)
+        monkeypatch.setattr(main_provider_setup, "_ask_index", lambda *args, **kwargs: 1)
+
+    selected = _prompt_reasoning_effort_selection(["low", "medium", "high"], "medium")
+    text = shown.get("description") if renderer == "curses" else capsys.readouterr().out
+    assert text and "before answering" in text
+    assert "take longer" in text and "cost more" in text
+    assert selected == "medium"
 
 
 def test_reasoning_menu_orders_minimal_before_low(monkeypatch):

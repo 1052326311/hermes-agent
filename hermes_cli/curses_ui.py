@@ -735,7 +735,7 @@ def curses_radiolist(
         initial_cursor=selected, item_count=len(items), draw_header=_draw_header,
         draw_row=_draw_row, on_action=_on_action,
         extra_color_pairs=True,  # dim gray (pair 3) for unselected "was …" sale chrome
-        fallback=lambda: _radio_numbered_fallback(title, items, selected, cancel_returns),
+        fallback=lambda: _radio_numbered_fallback(title, items, selected, cancel_returns, description=description),
         cancel_value=cancel_returns, searchable=searchable,
         search_labels=search_labels if searchable else None)
 
@@ -794,7 +794,8 @@ def _radiolist_with_headings(
     return _run_curses_menu(
         initial_cursor=row_of_item.get(selected, 0), item_count=len(rows), draw_header=_draw_header,
         draw_row=_draw_row, on_action=_on_action, extra_color_pairs=True,
-        fallback=lambda: _radio_numbered_fallback(title, items, selected, cancel_returns, headings=headings),
+        fallback=lambda: _radio_numbered_fallback(
+            title, items, selected, cancel_returns, headings=headings, description=description),
         cancel_value=cancel_returns, searchable=searchable,
         search_labels=row_labels if searchable else None,
         selectable=lambda r: rows[r][0] == "i")
@@ -849,9 +850,11 @@ def format_radio_item_ansi(item: RadioItem) -> str:
 
 def _radio_numbered_fallback(
     title: str, items: list[RadioItem], selected: int, cancel_returns: int, *,
-    headings: Optional[dict[int, str]] = None) -> int:
+    headings: Optional[dict[int, str]] = None, description: str | None = None) -> int:
     """Text-based numbered fallback for radio selection (section titles printed, never numbered)."""
     print(color(f"\n  {title}", Colors.YELLOW))
+    if description:
+        print(color(description, Colors.DIM))
     print(color("  Select by number, Enter to confirm.\n", Colors.DIM))
     for i, label in enumerate(items):
         if headings and i in headings:
