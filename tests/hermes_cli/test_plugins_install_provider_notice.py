@@ -10,10 +10,12 @@ printed before; nothing is written to ``plugins.disabled``.
 from __future__ import annotations
 
 import os
+import json
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,38 +98,73 @@ def test_a_provider_plugin_left_unenabled_is_reported_as_active(world, tmp_path,
     assert providers.get_provider_profile("noticeprov") is not None  # the line matches what loads
 
 
-@pytest.mark.parametrize("provider,disabled", [(True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("provider,disabled,accept", [(True, False, False), (True, True, False),
+                                                    (False, False, False), (True, True, True)])
+@pytest.mark.parametrize("linked_home", [False, True])
+@pytest.mark.require_symlinks
 def test_install_explains_effective_activation_before_the_enable_decision(
-    world, tmp_path, capsys, monkeypatch, provider, disabled,
+    world, tmp_path, capsys, monkeypatch, provider, disabled, accept, linked_home,
 ):
     """#164782: declining the prompt must not conceal an already active provider."""
     if disabled:
         from hermes_cli.config import atomic_config_write
 
         atomic_config_write(world / "config.yaml", {"plugins": {"enabled": [], "disabled": ["noticeprov"]}})
+    if linked_home:
+        alias = tmp_path / "linked-home"
+        alias.symlink_to(world, target_is_directory=True)
+        monkeypatch.setenv("HERMES_HOME", str(alias))
     before = (world / "config.yaml").read_bytes()
     repo = _git_repo(tmp_path / "src", "noticeprov", provider=provider)
     monkeypatch.setattr(plugins_cmd, "_is_tty", lambda: True)
     decisions = []
 
-    def decline(prompt):
+    def decide(prompt):
         displayed = " ".join(capsys.readouterr().out.split())
         if provider and not disabled:
-            assert _new_line("noticeprov") in displayed
+            assert "Model provider 'noticeprov' is active even if you answer no." in displayed
+            assert "`hermes plugins disable noticeprov` turns it off." in displayed
+        elif provider:
+            assert "disabled via plugins.disabled. Answering yes re-enables it." in displayed
         else:
-            assert "Provider plugins are active" not in displayed
+            assert "Model provider" not in displayed
+        assert "Plugin installed" not in displayed
         decisions.append(prompt)
-        return False
+        return accept
 
-    monkeypatch.setattr(plugins_cmd, "_ask_yes", decline)
-    _install(repo, capsys, enable=None)
+    monkeypatch.setattr(plugins_cmd, "_ask_yes", decide)
+    after = _install(repo, capsys, enable=None)
 
     assert decisions == ["  Enable 'noticeprov' now? [y/N]: "]
-    assert (world / "config.yaml").read_bytes() == before
+    if accept:
+        assert "✓ Plugin noticeprov enabled." in after
+        assert "noticeprov" not in plugins_cmd._get_disabled_set()
+    else:
+        assert (world / "config.yaml").read_bytes() == before
+        assert (_new_line("noticeprov") if provider and not disabled else _old_line("noticeprov")) in after
     _clear_provider_caches()
     import providers
 
-    assert (providers.get_provider_profile("noticeprov") is not None) == (provider and not disabled)
+    assert (providers.get_provider_profile("noticeprov") is not None) == (provider and (not disabled or accept))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.require_symlinks
+def test_linked_provider_tree_keeps_its_activation_status(world, tmp_path, monkeypatch, capsys, nested):
+    """Resolving a home must not turn a plugin's own external symlink into a foreign path."""
+    repo = _git_repo(tmp_path / "external", "noticeprov", provider=True)
+    parent = world / "plugins" / "model-providers" if nested else world / "plugins"
+    parent.mkdir(parents=True, exist_ok=True)
+    (parent / "noticeprov").symlink_to(repo, target_is_directory=True)
+    alias = tmp_path / "linked-home"
+    alias.symlink_to(world, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(alias))
+    plugins_cmd.cmd_list(SimpleNamespace(enabled=False, user=True, no_bundled=True, plain=False, json=True))
+    rows = json.loads(capsys.readouterr().out)
+    assert next(row for row in rows if row["name"] == "noticeprov")["status"] == "enabled"
+    import providers
+
+    assert providers.get_provider_profile("noticeprov") is not None
 
 
 def test_an_ordinary_plugin_left_unenabled_prints_the_same_line_as_before(world, tmp_path, capsys):

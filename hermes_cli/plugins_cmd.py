@@ -888,10 +888,10 @@ def _default_on(dir_path, source: str) -> bool:
         return False
     if source != "bundled":
         from providers import _declares_model_provider_kind
-        root = _plugins_dir()
-        if path.name.startswith(("_", ".")) or path.parent not in (root, root / "model-providers"):
+        root, parent = _plugins_dir().resolve(), path.parent.resolve()
+        if path.name.startswith(("_", ".")) or parent not in (root, (root / "model-providers").resolve()):
             return False
-        if path.parent == root:
+        if parent == root:
             return _declares_model_provider_kind(path)
     manifest_file = _native_manifest_file(path)
     if manifest_file is None:

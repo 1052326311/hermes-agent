@@ -722,7 +722,10 @@ def _confirm_plugin_enable(target: Path, installed_name: str, console, *, is_mem
     if not _pc()._is_tty():
         return False
     if _pc()._default_on(target, "user"):
-        console.print(_not_enabled_notice(target, installed_name))
+        from providers import _plugin_disabled
+        state = ("disabled via plugins.disabled. Answering yes re-enables it." if _plugin_disabled(target)
+                 else f"active even if you answer no. `hermes plugins disable {installed_name}` turns it off.")
+        console.print(f"[dim]Model provider '{installed_name}' is {state}[/dim]")
     return _pc()._ask_yes(
         f"  Use '{installed_name}' as the memory provider now? [y/N]: " if is_memory_provider
         else f"  Enable '{installed_name}' now? [y/N]: ")
