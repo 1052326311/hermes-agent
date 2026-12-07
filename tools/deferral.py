@@ -211,8 +211,9 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
 
     Accepts the advertised batch shape ``{"calls": [{"name", "arguments"}, ...]}``
     and, tolerantly, the legacy single shape ``{"name": ..., "arguments": ...}``
-    (a single call is a batch of one). Each entry's ``arguments`` is coerced to
-    a dict (JSON strings parsed, ``None`` → ``{}``). Returns ``(entries, None)``
+    (a single call is a batch of one). JSON-string entries are decoded once before
+    validation. Each entry's ``arguments`` is coerced to a dict (JSON strings parsed,
+    ``None`` → ``{}``). Returns ``(entries, None)``
     or ``([], error_message)``.
     """
     raw_calls = args.get("calls")
@@ -222,9 +223,8 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
             return [], "tool_call requires 'calls' (an array of {name, arguments})"
         raw_calls = [{"name": args.get("name"), "arguments": args.get("arguments")}]
     if isinstance(raw_calls, str):
-        # Tolerate the model emitting the batch envelope as a JSON string —
-        # mirror the per-entry `arguments` handling below (#114484). strict=False at
-        # both sites: models leave literal newlines/tabs inside long string values.
+        # Tolerate a serialized envelope, as for entries and arguments (#114484).
+        # strict=False permits literal newlines/tabs inside string values.
         try:
             raw_calls = json.loads(raw_calls, strict=False)
         except json.JSONDecodeError as e:
@@ -236,6 +236,12 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
 
     entries: list[dict[str, Any]] = []
     for position, raw in enumerate(raw_calls):
+        if isinstance(raw, str):
+            # Decode the entry as well as its envelope/arguments, without repairing its content.
+            try:
+                raw = json.loads(raw, strict=False)
+            except (ValueError, RecursionError) as e:
+                return [], f"tool_call calls[{position}] is not valid JSON: {e}"
         if not isinstance(raw, dict):
             return [], f"tool_call calls[{position}] must be an object with 'name' and 'arguments'"
         name = str(raw.get("name") or "").strip()
