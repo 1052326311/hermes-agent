@@ -495,12 +495,14 @@ def _is_provider_active(provider: dict, config: dict, *, force_fresh: bool = Fal
 
 
 def _detect_active_provider_index(providers: list, config: dict, *, force_fresh: bool = False) -> int:
-    """Return the index of the currently active provider, or 0."""
+    """Prefer an active row, then the first credential-ready row, or 0."""
     from hermes_cli.tools_config import _provider_env_ready
 
     for i, p in enumerate(providers):
         if _is_provider_active(p, config, force_fresh=force_fresh):
             return i
+    # Another provider's saved keys must not pre-empt a later active row.
+    for i, p in enumerate(providers):
         if p.get("env_vars", []) and _provider_env_ready(p):  # fallback: env vars present → likely configured
             return i
     return 0
