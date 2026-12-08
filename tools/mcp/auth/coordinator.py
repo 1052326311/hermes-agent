@@ -40,6 +40,22 @@ _ORIGIN_ISS_ISSUERS = frozenset({"https://auth.monday.com/mcp"})
 _ASM_DISCOVERY_PATHS = ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration")
 _DISCOVERY_CONTEXT_LEAD = "Could not read authorization-server metadata"
 
+_REFRESH_ERROR_CODES = frozenset({
+    "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+    "unsupported_grant_type", "invalid_scope", "invalid_target", "server_error", "temporarily_unavailable",
+})
+
+
+def _refresh_error_suffix(response) -> str:
+    """Only fixed OAuth codes may reach logs; descriptions and unknown codes can echo tokens."""
+    # OAuthClientProvider.requires_response_body already buffers this response, so no extra I/O is needed.
+    try:
+        payload = json.loads(response.content)
+    except (ValueError, RecursionError):
+        return ""
+    code = payload.get("error") if isinstance(payload, dict) else None
+    return f" ({code})" if isinstance(code, str) and code in _REFRESH_ERROR_CODES else ""
+
 # A concrete Entra tenant endpoint as it appears in an RFC 9207 ``iss``: same front door and ``/v2.0``
 # path shape as the ``{tenantid}`` template, with the tenant spelled out (a GUID on the tenant-specific
 # endpoint, or the encoded placeholder itself).
@@ -813,7 +829,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
         await self._store_tokens(token_response)
 
     async def _handle_refresh_response(self, response) -> bool:
-        """Accept any 2xx refresh response; never log the body.
+        """Accept any 2xx refresh response; log only status and recognized OAuth error codes.
 
         Always releases the refresh fence: this is the single exit point of the
         fenced section, whatever the outcome.
@@ -825,7 +841,7 @@ class HermesMCPOAuthProvider(_SDKOAuthClientProvider):
 
     async def _hermes_handle_refresh_response(self, response) -> bool:
         if not (200 <= response.status_code < 300):
-            self._hermes_logger.warning("Token refresh failed: %s", response.status_code)
+            self._hermes_logger.warning("Token refresh failed: %s%s", response.status_code, _refresh_error_suffix(response))
             if await self._hermes_reload_tokens_after_refresh_failure():
                 self._hermes_logger.info(
                     "Recovered a peer-rotated refresh token instead of clearing the session"
