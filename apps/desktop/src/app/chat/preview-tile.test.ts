@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
+import { createElement } from 'react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 vi.mock('./right-rail/preview', () => ({
-  PreviewTilePane: () => null
+  PreviewTilePane: ({ tabId }: { tabId: string }) => createElement('div', { 'data-testid': `preview-body:${tabId}` })
 }))
 
 vi.mock('./right-rail/preview-console-store', () => ({
@@ -238,12 +239,14 @@ describe('preview tiles mirror the visible session tabs', () => {
     preview.openBrowserTab()
     const browser = tree.treePanesWithPrefix('preview-tile:')[0]
     expect(browser).toBeTruthy()
-    expect(model.findGroupOfPane(tree.$layoutTree.get()!, browser)?.id)
-      .toBe(model.findGroupOfPane(tree.$layoutTree.get()!, 'files')?.id)
+    expect(model.findGroupOfPane(tree.$layoutTree.get()!, browser)?.id).toBe(
+      model.findGroupOfPane(tree.$layoutTree.get()!, 'files')?.id
+    )
     session.$selectedStoredSessionId.set('sess-2')
     session.$selectedStoredSessionId.set('sess-1')
-    expect(model.findGroupOfPane(tree.$layoutTree.get()!, browser)?.id)
-      .toBe(model.findGroupOfPane(tree.$layoutTree.get()!, 'files')?.id)
+    expect(model.findGroupOfPane(tree.$layoutTree.get()!, browser)?.id).toBe(
+      model.findGroupOfPane(tree.$layoutTree.get()!, 'files')?.id
+    )
   })
 
   const htmlTarget = (path: string) =>
@@ -317,10 +320,7 @@ describe('preview tiles mirror the visible session tabs', () => {
     })
     registry.register({ area: 'panes', data: { placement: 'right' }, id: 'files', render: () => null })
     tree.$layoutTree.set(
-      model.split('row', [
-        model.group(['workspace']),
-        model.group(['portal-overview', 'files'], { active: 'files' })
-      ])
+      model.split('row', [model.group(['workspace']), model.group(['portal-overview', 'files'], { active: 'files' })])
     )
     tree.setTreePaneHidden('portal-overview', true)
     tree.setTreePaneHidden('files', true)
@@ -417,6 +417,93 @@ describe('preview tiles mirror the visible session tabs', () => {
 
   const browserTarget = (url: string) => ({ kind: 'url', label: url, source: url, url }) as const
 
+  it.each([false, true])('keeps a collapsed preview column closed on session navigation (portal=%s)', async portal => {
+    const { model, preview, session, tree } = await setup()
+    const { registry } = await import('@/contrib/registry')
+    const layout = await import('@/store/layout')
+    const { $shellChoice } = await import('@/store/shell-variant')
+    $shellChoice.set(portal)
+    if (portal) {
+      registry.register({ area: 'panes', data: { placement: 'right' }, id: 'files', render: () => null })
+      tree.$layoutTree.set(model.split('row', [model.group(['workspace']), model.group(['files'])]))
+    }
+    const toggle = portal
+      ? (await import('../redesign/developer-tool-panel')).toggleDeveloperToolPanel
+      : layout.toggleRightSide
+    session.$selectedStoredSessionId.set('sess-1')
+    const target = htmlTarget('/work/collapsed.html')
+    preview.openPreview(target)
+    const tabId = layout.$rightRailActiveTabId.get()
+    const paneId = `preview-tile:${tabId}`
+    expect(tree.isPaneVisible(paneId)).toBe(true)
+
+    toggle()
+    expect(tree.isPaneVisible(paneId)).toBe(false)
+    session.$selectedStoredSessionId.set('sess-2')
+    preview.openPreview(htmlTarget('/work/other.html'))
+    expect(tree.isPaneVisible(`preview-tile:${layout.$rightRailActiveTabId.get()}`)).toBe(true)
+    preview.setPreviewRenderMode(tabId!, 'source')
+    session.$selectedStoredSessionId.set('sess-1')
+
+    expect(layout.$rightRailActiveTabId.get()).toBe(tabId)
+    expect(tree.treePanesWithPrefix('preview-tile:')).toContain(paneId)
+    expect(tree.isPaneVisible(paneId)).toBe(false)
+
+    const { useStore } = await import('@nanostores/react')
+    const { act, render } = await import('@testing-library/react')
+    const { MemoryRouter } = await import('react-router')
+    const { TreeGroup } = await import('@/components/pane-shell/tree/renderer/tree-group')
+    const { stubMenuDomApis, stubResizeObserver } = await import('@/test/jsdom')
+    stubMenuDomApis()
+    stubResizeObserver()
+    vi.stubGlobal('CSS', { ...globalThis.CSS, escape: (value: string) => value })
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    function PreviewZone() {
+      const root = useStore(tree.$layoutTree)
+      const node = root && model.findGroupOfPane(root, paneId)
+
+      return node ? createElement(TreeGroup, { node, parentAxis: 'row' }) : null
+    }
+
+    const view = render(createElement(MemoryRouter, null, createElement(PreviewZone)))
+    onTestFinished(() => view.unmount())
+    const body = view.queryByTestId(`preview-body:${tabId}`)
+    expect(body === null || body.closest('[hidden], [inert], [aria-hidden="true"]') !== null).toBe(true)
+
+    act(() => preview.openPreview(target))
+    expect(tree.isPaneVisible(paneId)).toBe(true)
+    expect(view.getByTestId(`preview-body:${tabId}`).closest('[hidden], [inert], [aria-hidden="true"]')).toBeNull()
+    act(() => {
+      toggle()
+      preview.openPreview(htmlTarget('/work/new.html'))
+    })
+    expect(tree.isPaneVisible(`preview-tile:${layout.$rightRailActiveTabId.get()}`)).toBe(true)
+  })
+
+  it('keeps a remembered preview fold within its interface mode', async () => {
+    const { preview, session, tree } = await setup()
+    const layout = await import('@/store/layout')
+    const { setInterfaceMode } = await import('@/store/interface-mode')
+    const { $shellChoice } = await import('@/store/shell-variant')
+    $shellChoice.set(false)
+    session.$selectedStoredSessionId.set('sess-1')
+    preview.openPreview(htmlTarget('/work/scoped.html'))
+    const paneId = `preview-tile:${layout.$rightRailActiveTabId.get()}`
+    layout.toggleRightSide()
+    expect(tree.isPaneVisible(paneId)).toBe(false)
+    session.$selectedStoredSessionId.set('sess-2')
+
+    setInterfaceMode('simple')
+    session.$selectedStoredSessionId.set('sess-1')
+    expect(tree.isPaneVisible(paneId)).toBe(true)
+
+    setInterfaceMode('advanced')
+    expect(tree.isPaneVisible(paneId)).toBe(false)
+  })
+
   it('unmounts only the longest-hidden live page past the cap, and reopens it on return', async () => {
     const { preview, session, tree } = await setup()
     const { registry } = await import('@/contrib/registry')
@@ -491,7 +578,12 @@ describe('preview tiles mirror the visible session tabs', () => {
 
     const previewPane = tree.treePanesWithPrefix('preview-tile:')[0]
     expect(previewPane).toBeTruthy()
-    tree.$layoutTree.set(model.split('row', [model.group(['workspace']), model.group(['files', previewPane], { active: 'files', id: 'grp-right' })]))
+    tree.$layoutTree.set(
+      model.split('row', [
+        model.group(['workspace']),
+        model.group(['files', previewPane], { active: 'files', id: 'grp-right' })
+      ])
+    )
 
     preview.retargetPreviewTabsForRename('/work/notes.txt', '/work/renamed.txt')
 

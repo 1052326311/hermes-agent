@@ -20,13 +20,15 @@ import {
   prepareDeveloperToolPanel
 } from '@/app/redesign/developer-tool-panel'
 import { togglePaneReveal } from '@/components/pane-shell'
-import { findGroup } from '@/components/pane-shell/tree/model'
+import { findGroup, findGroupOfPane, type LayoutNode } from '@/components/pane-shell/tree/model'
 import {
   $activeTreeGroup,
   $layoutTree,
   $narrowViewport,
+  activateTreePane,
   closeTabPane,
   revealTreePane,
+  setTreeGroupMinimized,
   treePanesWithPrefix
 } from '@/components/pane-shell/tree/store'
 import { holdTabOpeners } from '@/components/pane-shell/tree/tab-opener'
@@ -35,6 +37,7 @@ import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { ToolIcon } from '@/components/ui/tool-icon'
 import { translateNow } from '@/i18n'
 import { openExternalLink } from '@/lib/external-link'
+import { modeLayout } from '@/store/interface-mode'
 import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from '@/store/layout'
 import { openOverviewPane, OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import {
@@ -55,7 +58,8 @@ import {
   popOutBrowserTab,
   preferredVisibleTabId,
   type PreviewTarget,
-  setPreviewTabPinned
+  setPreviewTabPinned,
+  tabInstanceToken
 } from '@/store/preview'
 import { explicitOpenBlocksZone, PREVIEW_TILE_PREFIX } from '@/store/preview-explicit'
 import { $focusedTreePaneId } from '@/store/session-focus'
@@ -264,6 +268,44 @@ function existingPreviewAnchor(tabId: string): string | undefined {
  *  and the tree's active pane agreeing, and front a tile when its tab is
  *  selected. Call once from the root. */
 export function watchPreviewTiles(): void {
+  const minimizedTabsByScope = new Map<string, WeakSet<symbol>>()
+  let previousScope = ''
+  const rehomedSelections = new Set<RightRailTabId | null>()
+
+  // Removing the last preview also removes its zone; retain its folded state
+  // by open-tab identity until that session's panes are adopted again.
+  const syncMinimizedTabs = (tree: LayoutNode | null, previous?: LayoutNode | null, restored = false) => {
+    if (modeLayout.restoring && !restored) {
+      return
+    }
+
+    const scope = `${modeLayout.scope.shell}:${modeLayout.scope.mode}`
+    let minimizedTabs = minimizedTabsByScope.get(scope)
+
+    if (!minimizedTabs) {
+      minimizedTabs = new WeakSet()
+      minimizedTabsByScope.set(scope, minimizedTabs)
+    }
+
+    for (const tab of $visiblePreviewTabs.get()) {
+      const paneId = previewPaneId(tab.id)
+      const before = previousScope === scope && previous ? findGroupOfPane(previous, paneId) : null
+      const group = tree && findGroupOfPane(tree, paneId)
+      const token = tabInstanceToken(tab)
+
+      if (group?.minimized) {
+        minimizedTabs.add(token)
+      } else if (group && before?.minimized) {
+        minimizedTabs.delete(token)
+      } else if (group && !before && minimizedTabs.has(token)) {
+        setTreeGroupMinimized(group.id, true)
+      }
+    }
+    previousScope = scope
+  }
+
+  $layoutTree.listen(syncMinimizedTabs)
+  modeLayout.onRestore(() => syncMinimizedTabs($layoutTree.get(), null, true))
   watchPreviewTileMirror()
 
   window.hermesDesktop?.onBrowserPopoutClosed?.(tabId => {
@@ -271,13 +313,12 @@ export function watchPreviewTiles(): void {
     markBrowserTabPopped(tabId, false)
   })
 
-  // The reveal analog of session tiles (session-states calls revealTreePane on
-  // open): `openPreview` selects the tab, and the TREE must front its pane —
-  // un-minimize, un-hide, activate in its zone. Both stores, because re-opening
-  // the already-active tab changes only `$previewTabs` (fresh tab object), while
-  // switching tabs changes only the active id.
-  const reveal = () => {
-    const tabId = $rightRailActiveTabId.get()
+  // Selecting a tab is an explicit reveal; navigation only re-homes selection.
+  // Reopening an already-selected tab is handled by $previewReveal below.
+  const reveal = (tabId: RightRailTabId | null) => {
+    if (rehomedSelections.delete(tabId)) {
+      return
+    }
 
     if (tabId && targetFor(tabId) && !isPreviewSelectionHeld()) {
       revealTreePane(`${PREVIEW_TILE_PREFIX}:${tabId}`)
@@ -285,11 +326,8 @@ export function watchPreviewTiles(): void {
   }
 
   $rightRailActiveTabId.listen(reveal)
-  // One listener for the visible list: re-home the selection FIRST (a session
-  // switch or an unpin can leave the active tab outside the visible set, and
-  // a stale reveal of a just-hidden tab is a no-op — its pane left the tree),
-  // THEN reveal the tab the re-home left active. Registered after the mirror,
-  // so the pane set is already synced when this runs.
+  // The mirror has adopted the new drawer before its selection is restored.
+  // Neither that adoption nor navigation is an intent to reopen a folded pane.
   $visiblePreviewTabs.listen(() => {
     // A close picks the next selection itself, after the tree's close choice.
     if (isPreviewSelectionHeld()) {
@@ -299,15 +337,27 @@ export function watchPreviewTiles(): void {
     rehome()
 
     if (!isSilentPreviewTabUpdate()) {
-      reveal()
+      const tabId = $rightRailActiveTabId.get()
+      const tree = $layoutTree.get()
+      const paneId = tabId && previewPaneId(tabId)
+      const group = paneId && tree ? findGroupOfPane(tree, paneId) : null
+
+      if (group && paneId) {
+        activateTreePane(group.id, paneId)
+      }
     }
   })
   $previewReveal.listen(request => {
-    if (!request || !$portalShell.get() || !targetFor(request.id)) {
+    if (!request || !targetFor(request.id)) {
       return
     }
 
     const paneId = `${PREVIEW_TILE_PREFIX}:${request.id}`
+
+    if (!$portalShell.get()) {
+      revealTreePane(paneId)
+      return
+    }
 
     // The wide redesign's one side panel owns every page: open pinned Overview
     // and gather the preview into it (root-row column, never a second split or
@@ -320,17 +370,20 @@ export function watchPreviewTiles(): void {
 
       // One open for opener tracking: fronting the Overview on the way must not
       // make it the preview's opener (closing the preview returns to its opener).
-      holdTabOpeners(() => {
-        openOverviewPane()
-        revealTreePane(OVERVIEW_PANE_ID)
-        prepareDeveloperToolPanel(paneId)
+      holdTabOpeners(
+        () => {
+          openOverviewPane()
+          revealTreePane(OVERVIEW_PANE_ID)
+          prepareDeveloperToolPanel(paneId)
 
-        if (chatPane && chatPane !== paneId) {
-          revealTreePane(chatPane)
-        }
+          if (chatPane && chatPane !== paneId) {
+            revealTreePane(chatPane)
+          }
 
-        revealTreePane(paneId)
-      }, () => $layoutTree.get())
+          revealTreePane(paneId)
+        },
+        () => $layoutTree.get()
+      )
 
       return
     }
@@ -355,6 +408,7 @@ export function watchPreviewTiles(): void {
     const preferred = preferredVisibleTabId()
 
     if (preferred !== $rightRailActiveTabId.get()) {
+      rehomedSelections.add(preferred)
       selectRightRailTab(preferred)
     }
   }
