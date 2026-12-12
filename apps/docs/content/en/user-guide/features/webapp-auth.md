@@ -28,6 +28,8 @@ hermes webapp --host 0.0.0.0
 
 Running `hermes webapp register` without a target flag also auto-detects the callback URL from `webapp.public_url`, else a specific `webapp.host`, else this machine's LAN IPv4 address and `webapp.port` (default `9120`).
 
+Automatic LAN detection keeps a usable route address. If a VPN routes the probe through a Fake-IP address in `198.18.0.0/15`, Hermes uses the sole active LAN address instead. When several addresses remain, set `webapp.host` in `config.yaml` to the LAN or Tailscale address you want to serve before retrying. Explicit bindings keep that address for both the displayed URL and the sign-in callback.
+
 :::caution[What plain HTTP on another host loses]
 Browsers disable secure-context APIs on plain `http://` origins other than `localhost` / `127.0.0.1`: the Agent Screen viewer, microphone (dictation, live voice, remote wake word), clipboard reads (terminal paste, pasting images), and system notifications will not work over `http://<lan-ip>:9120`. To keep all features, serve the Webapp over HTTPS using a reverse proxy or tunnel (`webapp.public_url`) or reach `127.0.0.1` over an SSH tunnel.
 :::

@@ -20,6 +20,7 @@ file under the gateway home, which the gateway reads when it serves the Webapp; 
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import socket
@@ -28,25 +29,38 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from hermes_platform.host.network import interface_ipv4_addresses, primary_ipv4_address
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 # Web Access's portal client: its id, the Portal it lives on and the callback last registered on it.
 _REGISTRATION_PATH = Path("webapp") / "sign-in-registration.json"
+_PRIVATE_LAN_NETWORKS = tuple(ipaddress.IPv4Network(prefix) for prefix in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+_TAILNET_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_BENCHMARK_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+_LAN_ADDRESS_REQUIRED = (
+    "Could not choose a LAN address automatically. Set webapp.host in config.yaml "
+    "to this machine's LAN address, then try again.")
 
 
 class WebappAccessError(RuntimeError):
     """Remote access cannot be set up as asked; ``str(exc)`` is the user-facing reason."""
 
 
+def _usable_lan_address(address: str) -> bool:
+    ip = ipaddress.IPv4Address(address)
+    return not ip.is_multicast and ip not in _BENCHMARK_NETWORK and (
+        ip.is_global or ip in _TAILNET_NETWORK or any(ip in network for network in _PRIVATE_LAN_NETWORKS))
+
+
 def lan_address() -> Optional[str]:
-    """This machine's primary LAN IPv4 address, or None. Connecting a UDP socket only asks the kernel
-    which interface routes to a non-local address; no packet is sent."""
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("10.255.255.255", 1))
-            address = probe.getsockname()[0]
-    except OSError:
-        return None
-    return None if address.startswith("127.") or address == "0.0.0.0" else address
+    """The usable route source, or the sole active LAN address when routing selects a tunnel."""
+    primary = primary_ipv4_address()
+    if primary and _usable_lan_address(primary):
+        return primary
+    candidates = {address for address in interface_ipv4_addresses()
+                  if _usable_lan_address(address) and ipaddress.IPv4Address(address) not in _TAILNET_NETWORK}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def _public_url(raw: Optional[str]) -> str:
@@ -253,7 +267,7 @@ def plan(mode: str, public_url: Optional[str] = None) -> tuple[str, Optional[int
         host = _lan_host(gateway_home())
         address = _shown_address(host)
         if address is None:
-            raise WebappAccessError("This machine has no network address other devices can reach.")
+            raise WebappAccessError(_LAN_ADDRESS_REQUIRED)
         pinned = ""
         serving, port = _port_to_serve(gateway_home(), host)
         url = f"http://{address}:{serving}"
@@ -619,10 +633,7 @@ def _plan_cli_register(target: Path, args) -> tuple[str, dict[str, Any], list[st
         host = _lan_host(target)
         address = _shown_address(host)
         if address is None:
-            raise WebappAccessError(
-                "This machine has no LAN address other devices can reach. "
-                "Pass --public-url URL or --redirect-uri URI instead."
-            )
+            raise WebappAccessError(_LAN_ADDRESS_REQUIRED)
         if not settings.enabled:
             updates["webapp.enabled"] = True
         if settings.host != host:
@@ -664,10 +675,7 @@ def _plan_cli_register(target: Path, args) -> tuple[str, dict[str, Any], list[st
         return f"{bind_origin(settings.host, settings.port)}/auth/callback", updates, clears
     lan_ip = lan_address()
     if not lan_ip:
-        raise WebappAccessError(
-            "Could not detect a LAN address for this machine. "
-            "Pass --public-url URL or --redirect-uri URI instead."
-        )
+        raise WebappAccessError(_LAN_ADDRESS_REQUIRED)
     return f"http://{lan_ip}:{settings.port}/auth/callback", updates, clears
 
 

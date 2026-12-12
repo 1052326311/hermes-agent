@@ -435,8 +435,96 @@ def portal(monkeypatch):
     monkeypatch.setattr(dashboard_register, "_register_self_hosted_client", register)
     monkeypatch.setattr(auth, "resolve_nous_access_token", lambda: "throwaway-access-token")
     monkeypatch.setattr(webapp_access, "nous_signed_in", lambda: True)
+    real_lan_address = webapp_access.lan_address
     monkeypatch.setattr(webapp_access, "lan_address", lambda: "192.168.1.50")
-    return SimpleNamespace(clients=clients, requests=requests)
+    return SimpleNamespace(clients=clients, requests=requests, lan_address=real_lan_address)
+
+
+def _network_routes(monkeypatch, primary, interfaces):
+    import socket
+    from types import SimpleNamespace
+
+    import psutil
+
+    route = [primary]
+    original_socket = socket.socket
+
+    class RoutedSocket(original_socket):
+        def connect(self, address):
+            if self.family == socket.AF_INET and self.type == socket.SOCK_DGRAM:
+                if route[0] is None:
+                    raise OSError("no route")
+                self.route_probe = True
+                return None
+            return super().connect(address)
+
+        def getsockname(self):
+            if getattr(self, "route_probe", False):
+                return route[0], 0
+            return super().getsockname()
+
+    monkeypatch.setattr(socket, "socket", RoutedSocket)
+    monkeypatch.setattr(psutil, "net_if_addrs", lambda: {
+        name: [SimpleNamespace(family=socket.AF_INET, address=address) for address in addresses]
+        for name, _up, addresses in interfaces
+    })
+    monkeypatch.setattr(psutil, "net_if_stats", lambda: {
+        name: SimpleNamespace(isup=up) for name, up, _addresses in interfaces
+    })
+    return route
+
+
+@pytest.mark.parametrize("primary", ["198.18.0.1", "198.19.128.1", None, "192.168.1.50"])
+def test_lan_start_registers_and_displays_a_usable_interface(client, restarts, portal, monkeypatch, primary):
+    from types import SimpleNamespace
+
+    from hermes_cli import webapp_access
+
+    monkeypatch.setattr(webapp_access, "lan_address", portal.lan_address)
+    route = _network_routes(monkeypatch, primary, [
+        ("tunnel", True, ["198.19.128.1"]), ("lan", True, ["192.168.1.50"]),
+        ("tailnet", True, ["100.64.0.10"]), ("disconnected", False, ["10.1.2.3"]),
+        ("linklocal", True, ["169.254.120.141"]),
+    ])
+    response = client.post("/api/webapp-access/start", json={"mode": "lan"})
+    assert response.status_code == 200, response.text
+    assert [r["callback"] for r in portal.requests] == [LAN_CALLBACK]
+    assert client.get("/api/webapp-access/status").json()["lan_address"] == "192.168.1.50"
+    route[0] = "198.19.128.1"
+    assert webapp_access.registered_lan_origin(webapp_access.gateway_home(), 9120) == "http://192.168.1.50:9120"
+    for lan in (False, True):
+        callback, _updates, _clears = webapp_access._plan_cli_register(
+            webapp_access.gateway_home(), SimpleNamespace(lan=lan))
+        assert callback == LAN_CALLBACK
+    assert client.post("/api/webapp-access/start", json={"mode": "lan"}).status_code == 200
+    assert len(portal.requests) == 1
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_lan_requires_an_explicit_bind_before_registration(client, restarts, portal, monkeypatch, reverse):
+    from types import SimpleNamespace
+
+    from hermes_cli import webapp_access
+    from hermes_cli.config import save_config
+
+    monkeypatch.setattr(webapp_access, "lan_address", portal.lan_address)
+    interfaces = [("tunnel", True, ["198.19.128.1"]), ("lan", True, ["192.168.1.50"]),
+                  ("virtual", True, ["172.19.32.1"]), ("tailnet", True, ["100.64.0.10"])]
+    _network_routes(monkeypatch, "198.19.128.1", interfaces[::-1] if reverse else interfaces)
+    before = _config()
+    response = client.post("/api/webapp-access/start", json={"mode": "lan"})
+    assert response.status_code == 400, response.text
+    assert "webapp.host" in response.json()["detail"]
+    assert portal.requests == restarts == []
+    assert _config() == before
+    for lan in (False, True):
+        with pytest.raises(webapp_access.WebappAccessError, match="webapp.host"):
+            webapp_access._plan_cli_register(webapp_access.gateway_home(), SimpleNamespace(lan=lan))
+    save_config({**before, "webapp": {"host": "100.64.0.10"}})
+    response = client.post("/api/webapp-access/start", json={"mode": "lan"})
+    assert response.status_code == 200, response.text
+    assert [r["callback"] for r in portal.requests] == ["http://100.64.0.10:9120/auth/callback"]
+    assert client.get("/api/webapp-access/status").json()["lan_address"] == "100.64.0.10"
 
 
 def _env_bytes() -> bytes:
