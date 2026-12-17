@@ -4,6 +4,7 @@ mapped to the contract's records."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -67,6 +68,8 @@ from ._errors import refusals
 from ._store.retirement import create_conflict
 
 __all__ = ["SQLiteSessionRepository", "session_record"]
+
+logger = logging.getLogger(__name__)
 
 # The fork markers a child carries in ``model_config``, in the order the first non-blank one names its kind.
 _MARKERS = (
@@ -136,6 +139,18 @@ def _listed(values: Optional[Sequence[str]]) -> Optional[list[str]]:
     return list(values) if values else None
 
 
+def _stored_int(row: Mapping[str, Any], field: str) -> int:
+    """Read an integer session cell without letting one corrupt row break its callers."""
+    value = row.get(field)
+    if value is None or value == "":
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        logger.warning("Using 0 for corrupt %s %r on session %s", field, value, row.get("id"))
+        return 0
+
+
 def session_record(row: Mapping[str, Any]) -> SessionRecord:
     """The record of one legacy session dict (``get_session`` and the listing rows; a compact row lacks the prompt
     columns)."""
@@ -191,7 +206,7 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         cwd=row.get("cwd"),
         git_branch=row.get("git_branch"),
         git_repo_root=row.get("git_repo_root"),
-        git_metadata_generation=int(row.get("git_metadata_generation") or 0),
+        git_metadata_generation=_stored_int(row, "git_metadata_generation"),
         title=row.get("title"),
         title_source=_TITLE_SOURCES.get(row.get("title_source")),
         last_activity_at=row.get("last_activity_at"),
@@ -202,22 +217,22 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         handoff_error=row.get("handoff_error"),
         compression_failure_cooldown_until=row.get("compression_failure_cooldown_until"),
         compression_failure_error=row.get("compression_failure_error"),
-        compression_fallback_streak=int(row.get("compression_fallback_streak") or 0),
-        compression_ineffective_count=int(row.get("compression_ineffective_count") or 0),
+        compression_fallback_streak=_stored_int(row, "compression_fallback_streak"),
+        compression_ineffective_count=_stored_int(row, "compression_ineffective_count"),
         compression_recovery_deadline=row.get("compression_recovery_deadline"),
-        compression_overload_streak=int(row.get("compression_overload_streak") or 0),
+        compression_overload_streak=_stored_int(row, "compression_overload_streak"),
         profile_name=row.get("profile_name"),
         transport_profile=row.get("transport_profile"),
-        rewind_count=int(row.get("rewind_count") or 0),
+        rewind_count=_stored_int(row, "rewind_count"),
         archived=bool(row.get("archived")),
         auto_archived=bool(row.get("auto_archived")),
         pinned=bool(row.get("pinned")),
         hidden=bool(row.get("hidden")),
         last_read_at=row.get("last_read_at"),
         tool_pin=_tool_pin(row.get("tool_names")),
-        transcript_revision=int(row.get("transcript_revision") or 0),
-        runtime_revision=int(row.get("runtime_revision") or 0),
-        runtime_generation=int(row.get("runtime_generation") or 0),
+        transcript_revision=_stored_int(row, "transcript_revision"),
+        runtime_revision=_stored_int(row, "runtime_revision"),
+        runtime_generation=_stored_int(row, "runtime_generation"),
         lineage_origin_id=origin_id,
         model_config_corrupt=is_corrupt_model_config(row.get("model_config")),
         model_config_json=row.get("model_config"),
