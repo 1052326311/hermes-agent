@@ -688,11 +688,20 @@ def _enabled_config_names() -> set[str]:
 
 def _not_connected(wanted: set[str], scope) -> set[str]:
     with _store.lock:
-        serving_nothing = {name for name in wanted
-                           if ((key := _resolve_server_key(name, scope, current=False)) in _store.servers
-                               and (key in _store.connect_errors
-                                    or getattr(_store.servers[key], "_park_reason", None) is not None))
-                           or (key in _store.lazy_configs and key in _store.connect_errors)}
+        def _ready(server: Any) -> bool:
+            return (getattr(server, "session", None) is not None
+                    and _loop._server_is_ready(server))
+
+        serving_nothing = set()
+        for name in wanted:
+            key = _resolve_server_key(name, scope, current=False)
+            server = _store.servers.get(key)
+            if server is not None and not _ready(server):
+                if key in _store.connect_errors or getattr(server, "_park_reason", None) is not None:
+                    serving_nothing.add(name)
+            elif key in _store.lazy_configs and key in _store.connect_errors:
+                if server is None or not _ready(server):
+                    serving_nothing.add(name)
     return _unregistered(wanted, scope) | serving_nothing
 
 

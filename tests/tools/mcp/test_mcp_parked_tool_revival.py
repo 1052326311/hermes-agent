@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -113,6 +114,24 @@ def test_parked_tool_revives_on_demand_and_refuses_permanent_or_auth_parks() -> 
         _run_on_mcp_loop(task_obj.shutdown, timeout=10.0)
         assert not task_obj._parked_tool_names
         assert try_revive_parked_tool("mcp__revive__read_item") is None
+
+
+def test_reload_counts_a_ready_parked_session_as_connected(monkeypatch) -> None:
+    """A stale park marker must not hide a session that already proved ready."""
+    store = get_runtime_store()
+    ready = threading.Event()
+    ready.set()
+    server = SimpleNamespace(session=object(), _ready=ready, _park_reason="from parked state")
+    with store.lock:
+        store.servers["stale"] = server
+    monkeypatch.setattr(mcp_manager, "_enabled_config_names", lambda: {"stale"})
+    monkeypatch.setattr(mcp_manager, "_resolve_server_key", lambda name, scope, current=False: name)
+    monkeypatch.setattr(mcp_models, "_mcp_registry_scope", lambda: None)
+
+    assert mcp_manager.mcp_reload_outcome() == (["stale"], [])
+
+    ready.clear()
+    assert mcp_manager.mcp_reload_outcome() == ([], ["stale"])
 
 
 def test_parked_resolution_is_read_only_and_hooks_or_scope_block_before_revival(monkeypatch) -> None:
