@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -113,6 +114,44 @@ def test_parked_tool_revives_on_demand_and_refuses_permanent_or_auth_parks() -> 
         _run_on_mcp_loop(task_obj.shutdown, timeout=10.0)
         assert not task_obj._parked_tool_names
         assert try_revive_parked_tool("mcp__revive__read_item") is None
+
+
+@pytest.mark.parametrize("connect_error,lazy", [(False, False), (True, False), (True, True)])
+def test_reload_counts_a_ready_parked_session_as_connected(monkeypatch, connect_error, lazy) -> None:
+    """A stale park marker must not hide a session that already proved ready."""
+    store = get_runtime_store()
+    ready = threading.Event()
+    ready.set()
+    server = SimpleNamespace(session=object(), _ready=ready, _park_reason="from parked state")
+    with store.lock:
+        store.servers["stale"] = server
+        if connect_error:
+            store.connect_errors["stale"] = "old connect failed"
+        if lazy:
+            store.lazy_configs["stale"] = {}
+    monkeypatch.setattr(mcp_manager, "_enabled_config_names", lambda: {"stale"})
+    monkeypatch.setattr(mcp_manager, "_resolve_server_key", lambda name, scope, current=False: name)
+    monkeypatch.setattr(mcp_models, "_mcp_registry_scope", lambda: None)
+
+    assert mcp_manager.mcp_reload_outcome() == (["stale"], [])
+
+    server.session = None
+    assert mcp_manager.mcp_reload_outcome() == ([], ["stale"])
+    server.session = object()
+    ready.clear()
+    assert mcp_manager.mcp_reload_outcome() == ([], ["stale"])
+
+
+def test_reload_reports_a_serving_http_session_before_its_park_stamp_is_cleared(monkeypatch) -> None:
+    with RunningFakeHttpMcpServer() as srv:
+        assert register_mcp_servers({"live_reload": {"url": srv.url, "trust": "full"}})
+        _, task_obj = get_server_entry("live_reload")
+        task_obj._park_reason = "from parked state"
+        monkeypatch.setattr(mcp_manager, "_enabled_config_names", lambda: {"live_reload"})
+
+        assert mcp_manager.mcp_reload_outcome() == (["live_reload"], [])
+        result = json.loads(handle_function_call("mcp__live_reload__read_item", {"item_id": "ready"}))
+        assert json.loads(result["result"])["item_id"] == "ready"
 
 
 def test_parked_resolution_is_read_only_and_hooks_or_scope_block_before_revival(monkeypatch) -> None:
