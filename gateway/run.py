@@ -52,6 +52,7 @@ from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from hermes_cli.fallback_config import pre_agent_fallback_notice
 from gateway.turn_executor import drain_workers
+from gateway.housekeeping.checkpoints import CheckpointPruneWorker
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
 _AGENT_CACHE_MAX_SIZE = 128
@@ -4063,14 +4064,6 @@ def _housekeeping_memory_trim() -> None:
     trim_memory_when_idle(reason="messaging gateway housekeeping")
 
 
-def _housekeeping_checkpoint_prune() -> None:
-    """Checkpoint store retention + size cap on a live timer; ``auto_prune_from_config`` gates on
-    ``checkpoints.auto_prune`` and the 24h ``.last_prune`` marker. Off the startup path because its
-    ``git gc`` can block for tens of seconds on a large store."""
-    from agent.checkpoints.maintenance import auto_prune_from_config
-    auto_prune_from_config()
-
-
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     """Drain each profile's worker queue through its own bots or, on platforms it doesn't own,
     through the primary's routed native bots or the shared Relay."""
@@ -4107,6 +4100,7 @@ def _start_gateway_housekeeping(
         housekeeping_media_caches, housekeeping_paste_sweep, housekeeping_settled_results,
         housekeeping_scratch_prune, maybe_post_auto_prune_prompt, tend_reserve)
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
+    checkpoint_prune = CheckpointPruneWorker(stop_event, runner)
     chores: list[tuple[int, str, Any]] = [
         # First every tick: re-stamp ``updated_at`` in gateway_state.json so it is a real heartbeat.
         # ``hermes gateway status`` / ``/api/status`` warn when it ages past 2x ``interval`` with the
@@ -4148,8 +4142,8 @@ def _start_gateway_housekeeping(
         # One ``stat`` per served home, then a detached child: cheap enough for every tick, and the
         # stamp, not the tick count, owns the hourly cadence. Path-based: it needs no profile scope.
         (1, "Scratch prune tick", lambda: housekeeping_scratch_prune(runner)),
-        # Last: a real prune can hold this thread; per served profile, as store and marker are (#145267).
-        (1, "Checkpoint prune tick", profile_scoped_chore(runner, _housekeeping_checkpoint_prune))]
+        # A prune may repack for minutes; only dispatch here so queued cron sends keep draining.
+        (1, "Checkpoint prune tick", checkpoint_prune.tick)]
 
     # Between ticks the queue file is watched so a worker's send goes out when it is queued,
     # not up to ``interval`` later (#117307); the tick's drain above remains the fallback.
@@ -4163,13 +4157,16 @@ def _start_gateway_housekeeping(
 
     logger.info("Gateway housekeeping started (interval=%ds)", interval)
     tick_count, idle_fence = 0, IdleTaskFence(stop_event)
-    while not stop_event.is_set():
-        tick_count += 1
-        for every, label, fn in chores:
-            if tick_count % every == 0:
-                _housekeeping_chore(label, fn)
-        wait_for_next_tick(stop_event, interval, queue_watch, _housekeeping_chore)
-    logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
+    try:
+        while not stop_event.is_set():
+            tick_count += 1
+            for every, label, fn in chores:
+                if tick_count % every == 0:
+                    _housekeeping_chore(label, fn)
+            wait_for_next_tick(stop_event, interval, queue_watch, _housekeeping_chore)
+    finally:
+        logger.info("Gateway housekeeping stopped (checkpoint prune settled: %s; idle-task runs settled: %s)",
+                    checkpoint_prune.close(), idle_fence.close())
 
 
 def _start_cron_ticker(stop_event: threading.Event, adapters=None, loop=None, interval: int = 60):
@@ -4193,8 +4190,8 @@ def _stop_cron_provider(provider) -> None:
 # Cron thread blocks on future.result(timeout=60) (cron/scheduler.py::_deliver_result) + margin.
 _CRON_SHUTDOWN_DRAIN_TIMEOUT = 65.0
 
-# Housekeeping's channel-directory refresh blocks on fut.result(timeout=30); cover that + margin.
-_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT = 35.0
+# Channel-directory refresh can block for 30s, then checkpoint and plugin workers drain for 4s each.
+_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT = 40.0
 
 
 async def _await_thread_exit(

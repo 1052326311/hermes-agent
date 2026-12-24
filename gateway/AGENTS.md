@@ -84,6 +84,8 @@ broadcast surfaces) and binds the WHOLE install's `providers.nous`, so shared ga
 
 ## Gateway lifecycle
 
+Checkpoint: `housekeeping/checkpoints.py`.
+
 **Warm pool: a live claim must match an owned cold boot without a restart.** Keep owner-dependent
 services dormant while unclaimed. Share their startup with `gateway/pool_claim/apply.py`: claim
 reruns neither gateway startup nor the HTTP lifespan. Extend the shared assertions in
