@@ -16,12 +16,17 @@ import {
   shouldAttemptSecondaryBundleHandoff
 } from './bundle-launch-handoff'
 import {
+  makeStableStamp,
+  privateLauncherUnit,
+  shippedLauncher,
+  stableStampAt
+} from './bundle-launch-handoff.test-helpers'
+import {
   filterMacBundlePidsFromPsComm,
   refreshLinuxBundledGatewayService,
   repairLinuxBundledGatewayService,
   rewriteSystemdBundlePayloadPaths
 } from './bundle-process-handoff'
-import type { InstallStamp } from './install-stamp'
 import { bundledPayload } from './payload-backend'
 
 const tempDirs: string[] = []
@@ -39,26 +44,6 @@ afterEach(() => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
-
-function makeStableStamp(overrides: Partial<InstallStamp> = {}): InstallStamp {
-  return {
-    schemaVersion: 1,
-    distribution: 'desktop-app',
-    payload: 'bundled',
-    source: 'build',
-    tag: 'v0.25.0',
-    commit: 'abc1234567890',
-    commitDate: 1700000000,
-    branch: 'main',
-    builtAt: '2026-12-09T00:00:00Z',
-    dirty: false,
-    baseVersion: '0.25.0',
-    displayVersion: '0.25.0',
-    distance: 0,
-    updateMechanism: 'electron-updater',
-    ...overrides
-  }
-}
 
 describe('shouldAttemptSecondaryBundleHandoff', () => {
   it('triggers on macOS Stable DMG when version differs from /Applications (upgrade or downgrade), not on same version', () => {
@@ -261,18 +246,18 @@ describe('isDurablePayloadForPlan and buildBundleMigrationCliArgs', () => {
     }
 
     expect(isDurablePayloadForPlan('/tmp/.mount_Hermes/resources/agent-payload', plan, 'linux')).toBe(false)
-    expect(
-      isDurablePayloadForPlan('/home/u/.local/share/hermes/bundles/0.25.0-abc/agent-payload', plan, 'linux')
-    ).toBe(true)
+    expect(isDurablePayloadForPlan('/home/u/.local/share/hermes/bundles/0.25.0-abc/agent-payload', plan, 'linux')).toBe(
+      true
+    )
     expect(isDurablePayloadForPlan('/Applications/Hermes.app/Contents/Resources/agent-payload', null, 'darwin')).toBe(
       true
     )
 
     // --appimage-extract-and-run runs from ephemeral appimage_extracted_* with plan=null -> MUST be rejected!
     expect(isEphemeralLinuxPayloadPath('/tmp/appimage_extracted_abcdef/resources/agent-payload', '/tmp')).toBe(true)
-    expect(isDurablePayloadForPlan('/tmp/appimage_extracted_abcdef/resources/agent-payload', null, 'linux', '/tmp')).toBe(
-      false
-    )
+    expect(
+      isDurablePayloadForPlan('/tmp/appimage_extracted_abcdef/resources/agent-payload', null, 'linux', '/tmp')
+    ).toBe(false)
     expect(isDurablePayloadForPlan('/opt/hermes/resources/agent-payload', null, 'linux', '/tmp')).toBe(true)
   })
 
@@ -386,43 +371,6 @@ describe('isDurablePayloadForPlan and buildBundleMigrationCliArgs', () => {
   })
 })
 
-
-// Shape `hermes gateway install` writes on a Linux bundled payload: the private launcher it publishes
-// inside that payload's checkout (`<payload>/hermes-agent/.hermes/bin/hermes`), never shipped in an AppImage.
-function privateLauncherUnit(root: string, args = '"gateway" "run"'): string {
-  const exe = `${root}/hermes-agent/.hermes/bin/hermes`
-
-  return [
-    '[Service]',
-    'Type=simple',
-    `ExecStart="${exe}" ${args}`,
-    'WorkingDirectory=/home/u/.hermes',
-    'Environment="HERMES_HOME=/home/u/.hermes"',
-    'ExecReload=/bin/kill -USR1 $MAINPID',
-    `ExecStop=-"${exe}" "--run-module" "gateway.systemd_stop_mark"`,
-    `ExecStopPost=-"${exe}" "--run-module" "gateway.cgroup_cleanup"`,
-    'TimeoutStopSec=70',
-    ''
-  ].join('\n')
-}
-
-function shippedLauncher(root: string, { runModule = true }: { runModule?: boolean } = {}): string {
-  const launcher = path.join(root, 'bin', 'hermes')
-  fs.mkdirSync(path.dirname(launcher), { recursive: true })
-  // Mirrors scripts/build/launchers.py posix_launcher's --run-module switch.
-  const body = runModule
-    ? '#!/usr/bin/env bash\nset -eu\nif [ "${1-}" = --run-module ]; then\n    module=$2\nfi\nexec python -P -c x "$@"\n'
-    : '#!/usr/bin/env bash\nset -eu\nexec python -P -c x "$@"\n'
-  fs.writeFileSync(launcher, body, { mode: 0o755 })
-
-  return launcher
-}
-
-function stableStampAt(root: string): void {
-  fs.mkdirSync(root, { recursive: true })
-  fs.writeFileSync(path.join(path.dirname(root), 'install-stamp.json'), JSON.stringify(makeStableStamp()))
-}
-
 describe('refreshLinuxBundledGatewayService private launcher (install-time generated)', () => {
   function setup(bundlesBase = path.join('.local', 'share', 'hermes', 'bundles')) {
     const homeDir = makeTempDir()
@@ -458,7 +406,9 @@ describe('refreshLinuxBundledGatewayService private launcher (install-time gener
 
     expect(ok).toBe(true)
     expect(reloads).toBe(1)
-    expect(fs.readFileSync(unit, 'utf8')).toBe(privateLauncherUnit(newRoot).replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`))
+    expect(fs.readFileSync(unit, 'utf8')).toBe(
+      privateLauncherUnit(newRoot).replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`)
+    )
   })
 
   it('keeps profile arguments and handles XDG_CONFIG_HOME and bundle paths with spaces', async () => {
@@ -527,10 +477,15 @@ describe('refreshLinuxBundledGatewayService private launcher (install-time gener
   })
 
   it('accepts the generated POSIX launcher with bare or quoted --run-module', async () => {
-    const generated = execFileSync(process.env.HERMES_TEST_PYTHON || 'python3', [
-      '-B', '-c',
-      "from launchers import posix_launcher; print(posix_launcher('hermes', 'hermes_cli.main:main', python='python', repo='repo', site='site', target='linux'))"
-    ], { cwd: path.resolve(__dirname, '../../../scripts/build'), encoding: 'utf8' })
+    const generated = execFileSync(
+      process.env.HERMES_TEST_PYTHON || 'python3',
+      [
+        '-B',
+        '-c',
+        "from launchers import posix_launcher; print(posix_launcher('hermes', 'hermes_cli.main:main', python='python', repo='repo', site='site', target='linux'))"
+      ],
+      { cwd: path.resolve(__dirname, '../../../scripts/build'), encoding: 'utf8' }
+    )
 
     for (const token of ['--run-module', '"--run-module"', "'--run-module'"]) {
       const { homeDir, oldRoot, newRoot, unit } = setup()
@@ -593,7 +548,9 @@ describe('repairLinuxBundledGatewayService (already-broken upgraded install)', (
 
     expect(ok).toBe(true)
     expect(reloads).toBe(1)
-    expect(fs.readFileSync(unit, 'utf8')).toBe(privateLauncherUnit(newRoot).replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`))
+    expect(fs.readFileSync(unit, 'utf8')).toBe(
+      privateLauncherUnit(newRoot).replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`)
+    )
     // Repair never moves another payload's unit (no broad path migration on a normal launch).
     expect(fs.readFileSync(unrelated, 'utf8')).toBe(privateLauncherUnit(otherRoot))
   })
@@ -640,7 +597,9 @@ describe('refreshLinuxBundledGatewayService failed daemon-reload stays retryable
     const before = [privateLauncherUnit(oldRoot), privateLauncherUnit(oldRoot, '"--profile" "work" "gateway" "run"')]
     units.forEach((unit, i) => fs.writeFileSync(unit, before[i], 'utf8'))
     const fixed = (text: string) =>
-      text.replaceAll(oldRoot, newRoot).replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`)
+      text
+        .replaceAll(oldRoot, newRoot)
+        .replaceAll(`${newRoot}/hermes-agent/.hermes/bin/hermes`, `${newRoot}/bin/hermes`)
 
     return { homeDir, unitDir, oldRoot, newRoot, units, before, fixed }
   }
@@ -721,9 +680,10 @@ describe('refreshLinuxBundledGatewayService failed daemon-reload stays retryable
     'preserves a %s during failed reload while restoring the untouched unit',
     async edit => {
       const { homeDir, oldRoot, newRoot, units, before, fixed } = setup()
-      const userEdit = edit === 'replacement'
-        ? '[Service]\nExecStart=/usr/local/bin/hermes gateway run\n'
-        : fixed(before[1]).replace('TimeoutStopSec=70\n', '')
+      const userEdit =
+        edit === 'replacement'
+          ? '[Service]\nExecStart=/usr/local/bin/hermes gateway run\n'
+          : fixed(before[1]).replace('TimeoutStopSec=70\n', '')
 
       const ok = await refreshLinuxBundledGatewayService(newRoot, {
         homeDir,
@@ -776,7 +736,9 @@ describe('refreshLinuxBundledGatewayService failed daemon-reload stays retryable
     expect(fs.readFileSync(units[0], 'utf8')).toBe(before[0])
     expect(fs.readFileSync(units[1], 'utf8')).toBe(fixed(before[1]))
     expect(observed).toEqual([fixed(before[1])])
-    expect(log).toHaveBeenCalledWith(expect.stringMatching(/could not restore systemd unit hermes-gateway-work.service: .*ENOSPC/))
+    expect(log).toHaveBeenCalledWith(
+      expect.stringMatching(/could not restore systemd unit hermes-gateway-work.service: .*ENOSPC/)
+    )
     expect(fs.readdirSync(unitDir).sort()).toEqual(units.map(unit => path.basename(unit)).sort())
   })
 
@@ -1859,7 +1821,17 @@ esac
         status: 'compatible',
         stop_class: null,
         target: { state: 'ok', version: '0.25.0', schema_version: 35, features: [], error: null },
-        profiles: [{ profile: 'default', home: path.join(home, '.hermes'), db_path: path.join(home, '.hermes', 'state.db'), status: 'compatible', compatible: true, blocking_features: [], reason: 'ok' }],
+        profiles: [
+          {
+            profile: 'default',
+            home: path.join(home, '.hermes'),
+            db_path: path.join(home, '.hermes', 'state.db'),
+            status: 'compatible',
+            compatible: true,
+            blocking_features: [],
+            reason: 'ok'
+          }
+        ],
         reason: 'ok'
       })
       const pythonIn = (resources: string) => path.join(resources, 'agent-payload', 'tools', 'python', 'bin', 'python3')
@@ -1883,16 +1855,38 @@ esac
         tag: 'v0.25.0-canary.20261221T000000Z',
         baseVersion: '0.25.0',
         displayVersion: '0.25.0-canary.20261221T000000Z',
-        runtime: { repoDir: 'hermes-agent', toolsDir: 'tools', storePython: 'tools/python/bin/python3', sitePackages: 'venv/lib/python3/site-packages', commands: { hermes: 'bin/hermes' } }
+        runtime: {
+          repoDir: 'hermes-agent',
+          toolsDir: 'tools',
+          storePython: 'tools/python/bin/python3',
+          sitePackages: 'venv/lib/python3/site-packages',
+          commands: { hermes: 'bin/hermes' }
+        }
       })
-      const origEnv = { HOME: process.env.HOME, APPDIR: process.env.APPDIR, APPIMAGE: process.env.APPIMAGE, HERMES_APPIMAGE_ROLLBACK_BACKUP: process.env.HERMES_APPIMAGE_ROLLBACK_BACKUP }
-      Object.assign(process.env, { HOME: home, APPDIR: path.dirname(process.execPath), APPIMAGE: appImage, HERMES_APPIMAGE_ROLLBACK_BACKUP: backupName })
+      const origEnv = {
+        HOME: process.env.HOME,
+        APPDIR: process.env.APPDIR,
+        APPIMAGE: process.env.APPIMAGE,
+        HERMES_APPIMAGE_ROLLBACK_BACKUP: process.env.HERMES_APPIMAGE_ROLLBACK_BACKUP
+      }
+      Object.assign(process.env, {
+        HOME: home,
+        APPDIR: path.dirname(process.execPath),
+        APPIMAGE: appImage,
+        HERMES_APPIMAGE_ROLLBACK_BACKUP: backupName
+      })
 
       try {
         const exit = vi.fn()
         let markerDuringDialog = false
         const baseDeps = {
-          app: { getPath: () => root, getVersion: () => '0.25.0', isInApplicationsFolder: () => true, moveToApplicationsFolder: () => false, exit } as never,
+          app: {
+            getPath: () => root,
+            getVersion: () => '0.25.0',
+            isInApplicationsFolder: () => true,
+            moveToApplicationsFolder: () => false,
+            exit
+          } as never,
           dialog: {
             showMessageBox: vi.fn(async () => {
               markerDuringDialog = fs.lstatSync(markerPath, { throwIfNoEntry: false })?.isFile() === true

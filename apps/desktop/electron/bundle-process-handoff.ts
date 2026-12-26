@@ -127,7 +127,9 @@ export async function runBundledSourceMigrationCli(
       }
     }
 
-    opts.log(`[migration] bundle_migration ${args[0] ?? ''} failed: ${err.stderr?.trim() || err.message || String(error)}`)
+    opts.log(
+      `[migration] bundle_migration ${args[0] ?? ''} failed: ${err.stderr?.trim() || err.message || String(error)}`
+    )
     throw error
   }
 }
@@ -333,10 +335,15 @@ function replaceUnquotedSystemdLine(line: string, newPayloadRoot: string, prevTr
 
 function extractReferencedBundlePayloadRoots(unitText: string): string[] {
   const roots = new Set<string>()
-  const re = /(?:^|(?<=[=:"']))(\/[^"'\r\n]*?\/hermes\/bundles\/[^/"'\r\n]+\/agent-payload)/gm
+  const re = /(?:^|(?<=[=:"']))[-@:+!]*(\/[^"'\r\n]*?\/agent-payload)(?=\/|["'\s]|$)/gm
 
   for (const match of unitText.matchAll(re)) {
-    const candidate = match[1]?.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\/+$/, '')
+    const candidate = match[1]
+      ?.replace(/\\"/g, '"')
+      .replace(/\\\\/g, '\\')
+      .replace(/%%/g, '%')
+      .replace(/\$\$/g, '$')
+      .replace(/\/+$/, '')
 
     if (candidate) {
       roots.add(candidate)
@@ -344,6 +351,50 @@ function extractReferencedBundlePayloadRoots(unitText: string): string[] {
   }
 
   return [...roots]
+}
+
+function payloadRootIdentity(root: string): string {
+  try {
+    return fs.realpathSync(root)
+  } catch {
+    // An upgrade may already have removed the old payload. Keep exact-path migration working.
+    return path.resolve(root)
+  }
+}
+
+function rewriteReferencedBundlePayloadPaths(
+  text: string,
+  newPayloadRoot: string,
+  previousPayloadDir: string | null | undefined,
+  repairOnly: boolean | undefined
+): string {
+  const currentIdentity = payloadRootIdentity(newPayloadRoot)
+  const previousIdentity = previousPayloadDir ? payloadRootIdentity(previousPayloadDir) : null
+  // Match directories before textual replacement: /home and /var/home may name the same payload.
+  // Longest roots first prevents replacing just a suffix of an aliased root.
+  const roots = extractReferencedBundlePayloadRoots(text).sort((a, b) => b.length - a.length)
+  let rewritten = text
+
+  for (const root of roots) {
+    const identity = payloadRootIdentity(root)
+    const superseded =
+      !repairOnly &&
+      (previousIdentity
+        ? identity === previousIdentity
+        : /\/hermes\/bundles\/[^/]+\/agent-payload$/.test(root) && isStableBundledStamp(readPayloadInstallStamp(root)))
+
+    if (identity === currentIdentity || superseded) {
+      rewritten = rewriteSystemdBundlePayloadPaths(rewritten, newPayloadRoot, root)
+    }
+  }
+
+  if (!repairOnly && previousPayloadDir && roots.length === 0) {
+    // Preserve explicit migrations outside the standard layout, but never replace a suffix of
+    // a foreign alias when a complete bundle root was identified above.
+    rewritten = rewriteSystemdBundlePayloadPaths(rewritten, newPayloadRoot, previousPayloadDir)
+  }
+
+  return rewritten
 }
 
 /**
@@ -419,8 +470,9 @@ function retargetMissingPrivateLauncher(unitText: string, payloadRoot: string): 
       return line
     }
 
-    const out = line.replace(exeField, (match, prefix: string) =>
-      prefix + (match.slice(prefix.length).startsWith('"') ? quotedPublic : publicExe)
+    const out = line.replace(
+      exeField,
+      (match, prefix: string) => prefix + (match.slice(prefix.length).startsWith('"') ? quotedPublic : publicExe)
     )
 
     if (out !== line) {
@@ -499,7 +551,8 @@ async function restoreUnreloadedUnits(written: UnitRewrite[], log: (message: str
 
 async function reloadUserSystemd(reloadDaemon: (() => Promise<void>) | undefined, log: (m: string) => void) {
   const reload =
-    reloadDaemon ?? (async () => void (await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 5_000 })))
+    reloadDaemon ??
+    (async () => void (await execFileAsync('systemctl', ['--user', 'daemon-reload'], { timeout: 5_000 })))
   let lastError: unknown = null
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -526,7 +579,8 @@ async function reloadUserSystemd(reloadDaemon: (() => Promise<void>) | undefined
  * Refresh a user systemd gateway service ONLY if it points at the superseded Stable
  * unpacked AppImage payload directory (never touching Canary or other channels).
  * `repairOnly` skips the payload move and only retargets units already naming `newPayloadRoot`'s
- * missing private launcher (an install an earlier upgrade left at 203/EXEC).
+ * directory (including symlink aliases) with a missing private launcher
+ * (an install an earlier upgrade left at 203/EXEC).
  */
 export async function refreshLinuxBundledGatewayService(
   newPayloadRoot: string,
@@ -574,23 +628,12 @@ export async function refreshLinuxBundledGatewayService(
 
     try {
       const text = await fs.promises.readFile(unitPath, 'utf8')
-      let rewritten = text
-
-      if (opts.repairOnly) {
-        // Only the private-launcher retarget below.
-      } else if (opts.previousPayloadDir) {
-        rewritten = rewriteSystemdBundlePayloadPaths(text, newPayloadRoot, opts.previousPayloadDir)
-      } else {
-        for (const candidateRoot of extractReferencedBundlePayloadRoots(text)) {
-          if (path.resolve(candidateRoot) === path.resolve(newPayloadRoot)) {
-            continue
-          }
-
-          if (isStableBundledStamp(readPayloadInstallStamp(candidateRoot))) {
-            rewritten = rewriteSystemdBundlePayloadPaths(rewritten, newPayloadRoot, candidateRoot)
-          }
-        }
-      }
+      let rewritten = rewriteReferencedBundlePayloadPaths(
+        text,
+        newPayloadRoot,
+        opts.previousPayloadDir,
+        opts.repairOnly
+      )
 
       const retargeted = retargetMissingPrivateLauncher(rewritten, newPayloadRoot)
 
