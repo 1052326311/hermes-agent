@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -145,6 +146,108 @@ class CheckJob:
     label: str
     argv: tuple[str, ...]
     cwd: Path
+    timeout: float = 300.0
+
+
+_TIMEOUT_EXIT_CODE = 124
+_INTERRUPTED_EXIT_CODE = 130
+_PROCESS_TERMINATION_GRACE_SECONDS = 2.0
+_SNAPSHOT_CHECK_TIMEOUT_SECONDS = 900.0
+
+
+def _as_text(value: str | bytes | None) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """Stop a timed-out command and drain its pipes after its descendants are gone."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                timeout=_PROCESS_TERMINATION_GRACE_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)  # windows-footgun: ok
+        except ProcessLookupError:
+            pass
+
+    try:
+        stdout, stderr = proc.communicate(timeout=_PROCESS_TERMINATION_GRACE_SECONDS)
+    except subprocess.TimeoutExpired as first_timeout:
+        if os.name == "nt":
+            proc.kill()
+        else:
+            try:
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))  # windows-footgun: ok
+            except ProcessLookupError:
+                pass
+        try:
+            stdout, stderr = proc.communicate(timeout=_PROCESS_TERMINATION_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=_PROCESS_TERMINATION_GRACE_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            stdout = first_timeout.output or ""
+            stderr = first_timeout.stderr or ""
+
+    return _as_text(stdout), _as_text(stderr)
+
+
+def _run_command(
+    argv: Iterable[str],
+    *,
+    cwd: Path,
+    env: dict[str, str] | None,
+    timeout: float,
+) -> tuple[int, str, bool]:
+    """Run a check in an owned process tree, returning code, combined output and timeout state."""
+    if os.name == "nt":
+        proc: subprocess.Popen[str] = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    else:
+        proc = subprocess.Popen(
+            list(argv),
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        stdout, stderr = _terminate_process_tree(proc)
+        return _TIMEOUT_EXIT_CODE, _as_text(stdout) + _as_text(stderr), True
+    except KeyboardInterrupt:
+        stdout, stderr = _terminate_process_tree(proc)
+        return _INTERRUPTED_EXIT_CODE, _as_text(stdout) + _as_text(stderr), False
+
+    return proc.returncode or 0, _as_text(stdout) + _as_text(stderr), False
 
 
 def _is_zero_sha(sha: str | None) -> bool:
@@ -536,20 +639,11 @@ def plan_checks(
 
 def _run_job(job: CheckJob, env: dict[str, str] | None = None) -> tuple[CheckJob, int, str, float]:
     t0 = time.monotonic()
-    proc = subprocess.run(
-        list(job.argv),
-        cwd=job.cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        timeout=300,
-        check=False,
-    )
+    code, output, timed_out = _run_command(job.argv, cwd=job.cwd, env=env, timeout=job.timeout)
     elapsed = time.monotonic() - t0
-    return job, proc.returncode, (proc.stdout + proc.stderr).strip(), elapsed
+    if timed_out:
+        output = f"{output}\n{job.label} timed out after {job.timeout:g}s".strip()
+    return job, code, output.strip(), elapsed
 
 
 def _execute_jobs(
@@ -753,15 +847,16 @@ def _judge_commit_snapshot(
         else:
             run_env = {k: v for k, v in os.environ.items() if k not in ("GIT_INDEX_FILE", "GIT_WORK_TREE")}
             run_env["GIT_DIR"] = git_dir
-            proc = subprocess.run(
-                check_argv,
-                cwd=tree_dir,
-                env=run_env,
-                stdin=subprocess.DEVNULL,
-                timeout=900,
-                check=False,
+            check_rc, check_output, timed_out = _run_command(
+                check_argv, cwd=tree_dir, env=run_env, timeout=_SNAPSHOT_CHECK_TIMEOUT_SECONDS
             )
-            check_rc = proc.returncode
+            if check_output:
+                print(check_output)
+            if timed_out:
+                print(
+                    f"pre-push: snapshot check timed out after {_SNAPSHOT_CHECK_TIMEOUT_SECONDS:g}s",
+                    file=sys.stderr,
+                )
         js_rc = _run_snapshot_js_lane(repo, tree_dir, git_dir, index_file, effective_base, changed, dry_run=dry_run)
         return check_rc if check_rc != 0 else js_rc
 

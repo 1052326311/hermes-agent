@@ -8,9 +8,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import psutil
 import pytest
 
 from scripts import pre_push
+from tests.waiting import wait_until
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -51,6 +53,31 @@ def _init_repo(tmp_path: Path) -> Path:
     _git(repo, "add", "--all")
     _git(repo, "commit", "-q", "-m", "base")
     return repo
+
+
+@pytest.mark.platforms("posix")
+def test_timeout_kills_a_real_descendant_and_keeps_partial_output(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    child_code = "import time; time.sleep(120)"
+    parent_code = (
+        "import subprocess, sys, time; "
+        f"child = subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid)); "
+        "print('child ready', flush=True); time.sleep(120)"
+    )
+    job = pre_push.CheckJob(
+        "synthetic timeout",
+        (pre_push.sys.executable, "-c", parent_code),
+        tmp_path,
+        timeout=0.2,
+    )
+
+    result = pre_push._run_job(job)
+
+    child_pid = int(wait_until(lambda: pid_file.read_text(encoding="utf-8") if pid_file.exists() else ""))
+    assert result[1] == pre_push._TIMEOUT_EXIT_CODE
+    assert "child ready" in result[2]
+    wait_until(lambda: not psutil.pid_exists(child_pid), timeout=5, what="timed-out descendant to exit")
 
 
 def test_plan_checks_handles_dependents_deletions_and_package_owned_typecheck(tmp_path):
@@ -181,6 +208,31 @@ def test_judge_commit_snapshot_runs_pushed_commits_own_checker(tmp_path):
     (repo / "scripts/check").write_text("syntax error (((\n", encoding="utf-8")
     assert pre_push._judge_commit_snapshot(repo, pushed_sha) == 0
     assert marker.read_text(encoding="utf-8-sig") == f"--commit {pushed_sha}"
+
+
+@pytest.mark.platforms("posix")
+def test_snapshot_timeout_kills_checker_descendants(tmp_path, monkeypatch):
+    repo = _init_repo(tmp_path)
+    pid_file = tmp_path / "snapshot-child.pid"
+    (repo / "scripts/check").write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "Path(os.environ['SNAPSHOT_CHILD_PID']).write_text(str(child.pid))\n"
+        "print('snapshot child ready', flush=True)\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "scripts/check")
+    _git(repo, "commit", "-q", "-m", "committed slow checker")
+    pushed_sha = _git(repo, "rev-parse", "HEAD")
+    base_sha = _git(repo, "rev-parse", "HEAD^1")
+    monkeypatch.setenv("SNAPSHOT_CHILD_PID", str(pid_file))
+    monkeypatch.setattr(pre_push, "_SNAPSHOT_CHECK_TIMEOUT_SECONDS", 0.2)
+
+    assert pre_push._judge_commit_snapshot(repo, pushed_sha, base=base_sha) == pre_push._TIMEOUT_EXIT_CODE
+    child_pid = int(wait_until(lambda: pid_file.read_text(encoding="utf-8") if pid_file.exists() else ""))
+    wait_until(lambda: not psutil.pid_exists(child_pid), timeout=5, what="snapshot descendant to exit")
 
 
 def test_from_stdin_checks_actual_push_range_using_remote_sha(tmp_path):
